@@ -1,15 +1,20 @@
+import argparse
 import asyncio
 import json
 import logging
+import multiprocessing
+import os
 import re
+import sqlite3
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from typing import TypedDict
+from functools import partial
+from typing import Any, Iterable, Iterator, Sequence, TypedDict
 from urllib.parse import urljoin
 
 import aiohttp
 import aiosqlite
-import sqlite3
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
@@ -19,11 +24,19 @@ type DetailMap = dict[str, RawDetailValue]
 type CompanyListItem = dict[str, str]
 
 
-class CompanyDetail(TypedDict):
+class ProcessedCompany(TypedDict):
     name: str
     profile_url: str
     summary: str
-    raw_details: DetailMap
+    unp: str | None
+    city: str | None
+    legal_address: str | None
+    phones_json: str | None
+    emails_json: str | None
+    website: str | None
+    founded_year: int | None
+    activities_json: str | None
+    raw_details_json: str
 
 
 @dataclass(slots=True)
@@ -57,12 +70,6 @@ HEADERS = {
     )
 }
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
-MAX_WORKERS = 20
-MAX_QUEUE_SIZE = 200
-COMMIT_BATCH = 50
-DB_PATH = "residents.db"
-
-LOGGER = logging.getLogger("pvt_parser")
 
 LABEL_FIELD_MAP: dict[str, str] = {
     "унп": "unp",
@@ -85,6 +92,22 @@ LABEL_FIELD_MAP: dict[str, str] = {
     "год основания": "founded_year",
     "направления деятельности": "activities",
 }
+
+DEFAULT_DB_PATH = "residents.db"
+DEFAULT_LOG_LEVEL = "INFO"
+DEFAULT_DETAIL_WORKERS = 20
+DEFAULT_DETAIL_BATCH_SIZE = 32
+DEFAULT_CHUNK_SIZE = 160
+DEFAULT_PROCESSES = max(1, (os.cpu_count() or 2) - 1)
+
+LOGGER = logging.getLogger("pvt_parser")
+
+
+def configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
 
 async def fetch_html(
@@ -134,21 +157,6 @@ def parse_company_list(html: str) -> tuple[list[CompanyListItem], bool]:
     return items, has_next
 
 
-async def fetch_company_detail(
-    session: aiohttp.ClientSession,
-    company: CompanyListItem,
-) -> CompanyDetail:
-    html = await fetch_html(session, company["profile_url"])
-    soup = BeautifulSoup(html, "html.parser")
-    raw_details = extract_detail_block(soup)
-    return {
-        "name": company["name"],
-        "profile_url": company["profile_url"],
-        "summary": company["summary"],
-        "raw_details": raw_details,
-    }
-
-
 def extract_detail_block(soup: BeautifulSoup) -> DetailMap:
     block = soup.find("div", class_="block-unde")
     if not block:
@@ -181,18 +189,6 @@ def extract_detail_block(soup: BeautifulSoup) -> DetailMap:
     return details
 
 
-def _split_label(raw_label: str) -> tuple[str, str | None]:
-    cleaned = _clean_string(raw_label)
-    if ":" in cleaned:
-        label, _, remainder = cleaned.partition(":")
-        return label.strip(), remainder.strip()
-    return cleaned, None
-
-
-def _clean_string(value: str) -> str:
-    return value.replace("\xa0", " ").strip()
-
-
 def parse_structured_details(raw: DetailMap) -> StructuredDetails:
     structured = StructuredDetails()
 
@@ -217,8 +213,9 @@ def parse_structured_details(raw: DetailMap) -> StructuredDetails:
             case "founded_year":
                 structured.founded_year = structured.founded_year or _parse_year(value)
             case "activities":
-                activities = _parse_multi(value)
-                structured.activities = _merge_lists(structured.activities, activities)
+                structured.activities = _merge_lists(
+                    structured.activities, _parse_multi(value)
+                )
 
     if structured.phones:
         structured.phones = _deduplicate(structured.phones)
@@ -228,6 +225,18 @@ def parse_structured_details(raw: DetailMap) -> StructuredDetails:
         structured.activities = _deduplicate(structured.activities)
 
     return structured
+
+
+def _split_label(raw_label: str) -> tuple[str, str | None]:
+    cleaned = _clean_string(raw_label)
+    if ":" in cleaned:
+        label, _, remainder = cleaned.partition(":")
+        return label.strip(), remainder.strip()
+    return cleaned, None
+
+
+def _clean_string(value: str) -> str:
+    return value.replace("\xa0", " ").strip()
 
 
 def _normalize_label(label: str) -> str:
@@ -272,9 +281,9 @@ def _parse_year(value: RawDetailValue) -> int | None:
     single = _parse_single(value)
     if not single:
         return None
-    match = re.search(r"\d{4}", single)
-    if match:
-        return int(match.group(0))
+    match_four = re.search(r"\d{4}", single)
+    if match_four:
+        return int(match_four.group(0))
     return None
 
 
@@ -293,6 +302,13 @@ def _deduplicate(items: list[str]) -> list[str]:
             seen.add(item)
             unique.append(item)
     return unique
+
+
+def _chunked(sequence: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
+    if size <= 0:
+        raise ValueError("Размер блока должен быть положительным.")
+    for start in range(0, len(sequence), size):
+        yield sequence[start : start + size]
 
 
 async def ensure_schema(conn: aiosqlite.Connection) -> None:
@@ -356,15 +372,135 @@ async def _fetch_column_names(conn: aiosqlite.Connection) -> set[str]:
     return {row[1] for row in rows}
 
 
-async def save_company(
-    conn: aiosqlite.Connection,
-    *,
-    name: str,
-    profile_url: str,
-    summary: str,
+async def collect_company_list(detail_workers: int) -> list[CompanyListItem]:
+    connector = aiohttp.TCPConnector(limit=detail_workers)
+    async with aiohttp.ClientSession(
+        headers=HEADERS, timeout=REQUEST_TIMEOUT, connector=connector
+    ) as session:
+        companies: list[CompanyListItem] = []
+        page = 1
+        while True:
+            LOGGER.info("Загружаем страницу списка %d", page)
+            html = await fetch_list_page(session, page)
+            page_companies, has_next = parse_company_list(html)
+            if not page_companies:
+                LOGGER.info("Страница %d не содержит компаний.", page)
+            companies.extend(page_companies)
+            LOGGER.info(
+                "Страница %d: найдено компаний %d (всего %d)",
+                page,
+                len(page_companies),
+                len(companies),
+            )
+            if not has_next:
+                LOGGER.info("Дополнительных страниц списка нет.")
+                break
+            page += 1
+        return companies
+
+
+def worker_entrypoint(
+    chunk_index: int,
+    companies: Sequence[CompanyListItem],
+    detail_batch_size: int,
+    detail_workers: int,
+    log_level: str,
+) -> tuple[int, list[ProcessedCompany]]:
+    configure_logging(log_level)
+    worker_logger = logging.getLogger(f"pvt_parser.worker[{chunk_index}]")
+    worker_logger.info(
+        "Процесс %d начинает обработку %d компаний (batch_size=%d, workers=%d)",
+        os.getpid(),
+        len(companies),
+        detail_batch_size,
+        detail_workers,
+    )
+    try:
+        records = asyncio.run(
+            _process_companies_chunk(
+                companies=list(companies),
+                detail_batch_size=detail_batch_size,
+                detail_workers=detail_workers,
+                chunk_index=chunk_index,
+            )
+        )
+    except Exception:  # pylint: disable=broad-except
+        worker_logger.exception("Ошибка при обработке блока.")
+        return chunk_index, []
+
+    worker_logger.info("Блок обработан: %d компаний.", len(records))
+    return chunk_index, records
+
+
+async def _process_companies_chunk(
+    companies: list[CompanyListItem],
+    detail_batch_size: int,
+    detail_workers: int,
+    chunk_index: int,
+) -> list[ProcessedCompany]:
+    logger = logging.getLogger(f"pvt_parser.worker[{chunk_index}]")
+    results: list[ProcessedCompany] = []
+    connector = aiohttp.TCPConnector(limit=detail_workers)
+    async with aiohttp.ClientSession(
+        headers=HEADERS, timeout=REQUEST_TIMEOUT, connector=connector
+    ) as session:
+        for batch_number, batch in enumerate(
+            _chunked(companies, detail_batch_size), start=1
+        ):
+            logger.info(
+                "Блок %d: загружается партия %d (компаний: %d)",
+                chunk_index,
+                batch_number,
+                len(batch),
+            )
+            fetch_results = await _fetch_batch_html(
+                session, list(batch), logger, chunk_index, batch_number
+            )
+            for company, html in fetch_results:
+                if html is None:
+                    continue
+                soup = BeautifulSoup(html, "html.parser")
+                raw_details = extract_detail_block(soup)
+                structured = parse_structured_details(raw_details)
+                record = build_processed_company(company, structured, raw_details)
+                results.append(record)
+    return results
+
+
+async def _fetch_batch_html(
+    session: aiohttp.ClientSession,
+    batch: list[CompanyListItem],
+    logger: logging.Logger,
+    chunk_index: int,
+    batch_number: int,
+) -> list[tuple[CompanyListItem, str | None]]:
+    tasks = [
+        asyncio.create_task(fetch_html(session, company["profile_url"]))
+        for company in batch
+    ]
+    responses = await asyncio.gather(*tasks, return_exceptions=True)
+    results: list[tuple[CompanyListItem, str | None]] = []
+
+    for company, response in zip(batch, responses, strict=True):
+        if isinstance(response, Exception):
+            logger.error(
+                "Блок %d партия %d: ошибка загрузки %s: %s",
+                chunk_index,
+                batch_number,
+                company["profile_url"],
+                response,
+            )
+            results.append((company, None))
+        else:
+            results.append((company, response))
+    return results
+
+
+def build_processed_company(
+    company: CompanyListItem,
     structured: StructuredDetails,
     raw_details: DetailMap,
-) -> None:
+) -> ProcessedCompany:
     phones_json = (
         json.dumps(structured.phones, ensure_ascii=False) if structured.phones else None
     )
@@ -378,7 +514,47 @@ async def save_company(
     )
     raw_json = json.dumps(raw_details, ensure_ascii=False)
 
-    await conn.execute(
+    return ProcessedCompany(
+        name=company["name"],
+        profile_url=company["profile_url"],
+        summary=company["summary"],
+        unp=structured.unp,
+        city=structured.city,
+        legal_address=structured.legal_address,
+        phones_json=phones_json,
+        emails_json=emails_json,
+        website=structured.website,
+        founded_year=structured.founded_year,
+        activities_json=activities_json,
+        raw_details_json=raw_json,
+    )
+
+
+async def save_company_records(
+    conn: aiosqlite.Connection,
+    records: Iterable[ProcessedCompany],
+) -> None:
+    data = [
+        (
+            record["name"],
+            record["profile_url"],
+            record["summary"],
+            record["unp"],
+            record["city"],
+            record["legal_address"],
+            record["phones_json"],
+            record["emails_json"],
+            record["website"],
+            record["founded_year"],
+            record["activities_json"],
+            record["raw_details_json"],
+        )
+        for record in records
+    ]
+    if not data:
+        return
+
+    cursor = await conn.executemany(
         """
         INSERT INTO companies (
             name,
@@ -408,144 +584,122 @@ async def save_company(
             activities_json=excluded.activities_json,
             raw_details_json=excluded.raw_details_json
         """,
-        (
-            name,
-            profile_url,
-            summary,
-            structured.unp,
-            structured.city,
-            structured.legal_address,
-            phones_json,
-            emails_json,
-            structured.website,
-            structured.founded_year,
-            activities_json,
-            raw_json,
-        ),
+        data,
+    )
+    await cursor.close()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Сбор данных о резидентах ПВТ.")
+    parser.add_argument(
+        "--db-path", default=DEFAULT_DB_PATH, help="Путь к файлу SQLite."
+    )
+    parser.add_argument(
+        "--processes",
+        type=int,
+        default=DEFAULT_PROCESSES,
+        help="Количество процессов для обработки карточек компаний.",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=DEFAULT_CHUNK_SIZE,
+        help="Количество компаний, передаваемых в один процесс.",
+    )
+    parser.add_argument(
+        "--detail-batch-size",
+        type=int,
+        default=DEFAULT_DETAIL_BATCH_SIZE,
+        help="Количество карточек, загружаемых асинхронно перед разбором в процессе.",
+    )
+    parser.add_argument(
+        "--detail-workers",
+        type=int,
+        default=DEFAULT_DETAIL_WORKERS,
+        help="Ограничение одновременных HTTP-запросов внутри процесса.",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=DEFAULT_LOG_LEVEL,
+        help="Уровень логирования (например, INFO, DEBUG).",
+    )
+    return parser.parse_args()
+
+
+async def run(args: argparse.Namespace) -> None:
+    LOGGER.info(
+        "Запуск парсера. База данных: %s. Процессы: %d. Размер блока: %d. Партия карточек: %d. HTTP-потоков: %d",
+        args.db_path,
+        args.processes,
+        args.chunk_size,
+        args.detail_batch_size,
+        args.detail_workers,
     )
 
+    companies = await collect_company_list(detail_workers=args.detail_workers)
+    if not companies:
+        LOGGER.warning("Не удалось получить список компаний.")
+        return
 
-async def scrape_and_store(conn: aiosqlite.Connection) -> int:
-    queue: asyncio.Queue[CompanyListItem | None] = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
-    stats_lock = asyncio.Lock()
-    total_saved = 0
-    saved_since_commit = 0
+    LOGGER.info("Всего компаний в списке: %d", len(companies))
 
-    connector = aiohttp.TCPConnector(limit=MAX_WORKERS)
-    async with aiohttp.ClientSession(
-        headers=HEADERS, timeout=REQUEST_TIMEOUT, connector=connector
-    ) as session:
+    async with aiosqlite.connect(args.db_path) as conn:
+        await ensure_schema(conn)
 
-        async def worker(worker_id: int) -> None:
-            nonlocal total_saved, saved_since_commit
-            while True:
-                company = await queue.get()
-                try:
-                    if company is None:
-                        LOGGER.debug("Работник %d завершает работу.", worker_id)
-                        break
+        loop = asyncio.get_running_loop()
+        total_saved = 0
 
-                    try:
-                        detail = await fetch_company_detail(session, company)
-                    except Exception as error:
-                        LOGGER.error(
-                            "Работник %d: ошибка загрузки компании %s: %s",
-                            worker_id,
-                            company["profile_url"],
-                            error,
-                        )
-                        continue
+        with ProcessPoolExecutor(max_workers=args.processes) as executor:
+            futures = []
+            for chunk_index, chunk in enumerate(
+                _chunked(companies, args.chunk_size), start=1
+            ):
+                future = loop.run_in_executor(
+                    executor,
+                    partial(
+                        worker_entrypoint,
+                        chunk_index,
+                        list(chunk),
+                        args.detail_batch_size,
+                        args.detail_workers,
+                        args.log_level,
+                    ),
+                )
+                futures.append(future)
 
-                    structured = parse_structured_details(detail["raw_details"])
-                    await save_company(
-                        conn,
-                        name=detail["name"],
-                        profile_url=detail["profile_url"],
-                        summary=detail["summary"],
-                        structured=structured,
-                        raw_details=detail["raw_details"],
-                    )
+            for finished in asyncio.as_completed(futures):
+                chunk_index, records = await finished
+                if not records:
+                    LOGGER.warning("Блок %d не вернул результатов.", chunk_index)
+                    continue
 
-                    async with stats_lock:
-                        total_saved += 1
-                        saved_since_commit += 1
-                        if saved_since_commit >= COMMIT_BATCH:
-                            await conn.commit()
-                            LOGGER.info(
-                                "Промежуточно сохранено компаний: %d", total_saved
-                            )
-                            saved_since_commit = 0
-
-                finally:
-                    queue.task_done()
-
-        workers = [
-            asyncio.create_task(worker(worker_id))
-            for worker_id in range(1, MAX_WORKERS + 1)
-        ]
-
-        page = 1
-        while True:
-            LOGGER.info("Загружаем страницу %d", page)
-            try:
-                html = await fetch_list_page(session, page)
-            except Exception as error:
-                LOGGER.error("Не удалось загрузить страницу %d: %s", page, error)
-                break
-
-            companies, has_next = parse_company_list(html)
-            if not companies:
-                LOGGER.info("Страница %d не содержит компаний.", page)
-                if not has_next:
-                    break
-            else:
-                for company in companies:
-                    await queue.put(company)
+                await save_company_records(conn, records)
+                await conn.commit()
+                total_saved += len(records)
                 LOGGER.info(
-                    "Страница %d: добавлено компаний %d. Очередь: %d",
-                    page,
+                    "Блок %d сохранён. Суммарно сохранено компаний: %d / %d",
+                    chunk_index,
+                    total_saved,
                     len(companies),
-                    queue.qsize(),
                 )
 
-            if not has_next:
-                LOGGER.info("Следующих страниц нет. Завершение постановки задач.")
-                break
-
-            page += 1
-
-        for _ in workers:
-            await queue.put(None)
-
-        await queue.join()
-        await asyncio.gather(*workers, return_exceptions=True)
-
-    if saved_since_commit:
-        await conn.commit()
-
-    LOGGER.info("Обработка завершена. Всего сохранено компаний: %d", total_saved)
-    return total_saved
-
-
-async def run() -> None:
-    LOGGER.info("Запуск парсера. База данных: %s", DB_PATH)
-    async with aiosqlite.connect(DB_PATH) as conn:
-        await ensure_schema(conn)
-        total = await scrape_and_store(conn)
-        await conn.commit()
-    LOGGER.info("Готово. Всего сохранено компаний: %d", total)
+    LOGGER.info("Готово. Всего обработано и сохранено компаний: %d", total_saved)
 
 
 def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    args = parse_args()
+    configure_logging(args.log_level)
+
     try:
-        asyncio.run(run())
+        multiprocessing.set_start_method("spawn", force=True)
+    except RuntimeError:
+        pass
+
+    try:
+        asyncio.run(run(args))
     except KeyboardInterrupt:
         LOGGER.warning("Операция прервана пользователем.")
-    except Exception:
+    except Exception:  # pylint: disable=broad-except
         LOGGER.exception("Не удалось завершить выполнение.")
         sys.exit(1)
 
